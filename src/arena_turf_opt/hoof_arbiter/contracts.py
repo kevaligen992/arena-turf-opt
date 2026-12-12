@@ -5,6 +5,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Mapping
 
+# Safety-critical probe channels: a fault/missing reading on any of these means the
+# record is unverified (缺测待复核) and must not be used as a release basis.
+SAFETY_CRITICAL_FIELDS: tuple[str, ...] = ("moisture_pct", "rebound_kn", "shear_mpa", "drain_mmh")
+
 
 @dataclass(frozen=True)
 class ArenaSafetyBounds:
@@ -55,6 +59,7 @@ class RecordArbiterVerdict:
     quarantined: bool
     csi5_protected: bool
     reason: str
+    pending_review: bool = False
 
 
 @dataclass(frozen=True)
@@ -67,3 +72,4 @@ class ArbiterBatchReport:
     protected_csi5_ids: tuple[str, ...]
     quarantined_record_count: int
     active_record_count: int
+    pending_review_record_ids: tuple[str, ...] = ()

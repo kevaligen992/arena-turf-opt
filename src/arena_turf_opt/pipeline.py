@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import threading
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -48,10 +49,18 @@ class ArenaTurfPipeline:
 
     def __init__(self, db_path: str = ":memory:") -> None:
         self._mixes_cfg, self._bounds_cfg = load_default_configs()
+        # Serializes rank/retract/epoch-switch mutations so concurrent leaderboard
+        # publishing never reuses uncommitted or unreviewed release conclusions.
+        self._io_lock = threading.RLock()
         self.feed = PaddockFeedService(default_batch_size=8)
         self.rescaler = SandRescaleService()
         self.bounds = ArenaSafetyBounds.from_config(self._bounds_cfg)
-        self.arbiter = HoofArbiterService(bounds=self.bounds)
+        self.arbiter = HoofArbiterService(
+            bounds=self.bounds,
+            sentinel_values=tuple(
+                float(v) for v in self._mixes_cfg.get("sentinel_values", (-999.0, -9999.0, 99999.0))
+            ),
+        )
         self.reducer = FeltReducerService()
         self.probe = FootingProbeService()
         self.vault = EquineVaultService(db_path=db_path)
@@ -87,14 +96,26 @@ class ArenaTurfPipeline:
         learning_rate: float = 0.08, clip_norm: float = 2.5,
         season_profile: str = "all_weather", activate: bool = True,
     ) -> dict[str, Any]:
-        spec = RuleEpochSpec(epoch_id, weights, l2_lambda, learning_rate, clip_norm, season_profile)
-        ckpt = self.vault.register_rule_epoch(spec, activate=activate)
-        if activate:
-            self.scaler_spec = SandRescaleService.spec_from_config(self._mixes_cfg, rule_epoch=spec.epoch_id)
-            self.ranker.reset_for_epoch(spec, weights=ckpt.weights)
-        return {"epoch_id": spec.epoch_id, "activated": activate, "checkpoint": ckpt.to_dict()}
+        with self._io_lock:
+            spec = RuleEpochSpec(epoch_id, weights, l2_lambda, learning_rate, clip_norm, season_profile)
+            ckpt = self.vault.register_rule_epoch(spec, activate=activate)
+            if activate:
+                self.scaler_spec = SandRescaleService.spec_from_config(self._mixes_cfg, rule_epoch=spec.epoch_id)
+                self.ranker.reset_for_epoch(spec, weights=ckpt.weights)
+            return {"epoch_id": spec.epoch_id, "activated": activate, "checkpoint": ckpt.to_dict()}
 
     def rank_and_commit_batch(
+        self, batch_id: str, records: Sequence[PaddockObservation | Mapping[str, Any]],
+        rule_epoch: str | None = None, window_start: int | None = None,
+        window_end: int | None = None, micro_batch_size: int = 4,
+    ) -> dict[str, Any]:
+        with self._io_lock:
+            return self._rank_and_commit_batch_locked(
+                batch_id, records, rule_epoch=rule_epoch, window_start=window_start,
+                window_end=window_end, micro_batch_size=micro_batch_size,
+            )
+
+    def _rank_and_commit_batch_locked(
         self, batch_id: str, records: Sequence[PaddockObservation | Mapping[str, Any]],
         rule_epoch: str | None = None, window_start: int | None = None,
         window_end: int | None = None, micro_batch_size: int = 4,
@@ -143,6 +164,7 @@ class ArenaTurfPipeline:
             "extreme_remappings": rescale_sum.extreme_remappings,
             "quarantined_shards": list(arb_rep.quarantined_shards),
             "protected_csi5_ids": list(arb_rep.protected_csi5_ids),
+            "pending_review_record_ids": list(arb_rep.pending_review_record_ids),
             "step_index": step_res.step_index, "gradient_clipped": step_res.clipped,
             "weights": dict(step_res.weights_after),
             "ranked_mixes": [item.to_dict() for item in post_ranked],
@@ -169,11 +191,12 @@ class ArenaTurfPipeline:
         return step_res.weights_after, step_res.step_index, feed_rep.shards_seen
 
     def retract_shard(self, shard_id: str, reason: str = "late_venue_retraction") -> dict[str, Any]:
-        res = self.vault.retract_shard(shard_id, reason=reason, replay_fn=self._replay_for_retraction)
-        ckpt = self.vault.get_latest_checkpoint(res.epoch_id)
-        if ckpt is not None and ckpt.epoch_id == self.ranker.epoch_id:
-            self.ranker.load_weights(ckpt.weights, step_count=ckpt.step_count)
-        return res.to_dict()
+        with self._io_lock:
+            res = self.vault.retract_shard(shard_id, reason=reason, replay_fn=self._replay_for_retraction)
+            ckpt = self.vault.get_latest_checkpoint(res.epoch_id)
+            if ckpt is not None and ckpt.epoch_id == self.ranker.epoch_id:
+                self.ranker.load_weights(ckpt.weights, step_count=ckpt.step_count)
+            return res.to_dict()
 
     def run_demo(self) -> dict[str, Any]:
         records = build_sample_paddock_records(count=24, include_csi5=True)
@@ -203,6 +226,52 @@ class ArenaTurfPipeline:
             "passed": "shard-bad" in verdicts.quarantined_shards and "csi5-ok" in verdicts.protected_csi5_ids,
             "quarantined_shards": list(verdicts.quarantined_shards),
             "protected_csi5_ids": list(verdicts.protected_csi5_ids),
+        }
+
+        # Fault/missing probe readings must be held as pending review, never released
+        # onto the leaderboard nor misjudged as a drop-hammer spike.
+        missing_obs = [
+            PaddockObservation("miss-rebound", "arena-probe", "shard-probe", "mix-coastal-balanced-38",
+                               1_700_000_500, 0.25, 3.8, 13.0, 99999.0, 0.42, 50.0, 0.7),
+            PaddockObservation("miss-moisture", "arena-probe", "shard-probe", "mix-baltic-fine-42",
+                               1_700_000_600, 0.22, 4.2, None, 70.0, 0.42, 50.0, 0.7),
+        ]
+        miss_rep = self.arbiter.arbitrate_batch(missing_obs)
+        mv_reb = miss_rep.verdicts_by_id["miss-rebound"]
+        mv_moi = miss_rep.verdicts_by_id["miss-moisture"]
+        checks["missing_measurement_pending_review"] = {
+            "passed": (
+                mv_reb.pending_review and not mv_reb.quarantined and mv_reb.effective_weight == 0.0
+                and mv_moi.pending_review and not mv_moi.quarantined and mv_moi.effective_weight == 0.0
+                and set(miss_rep.pending_review_record_ids) == {"miss-rebound", "miss-moisture"}
+                and miss_rep.active_record_count == 0
+            ),
+            "pending_review_record_ids": list(miss_rep.pending_review_record_ids),
+        }
+
+        # A CSI5* record mixed into a waterlogged shard keeps its own protection but
+        # must not whitelist the shard's unverified records for selection.
+        mixed_obs = [
+            PaddockObservation("mix-w1", "arena-flood", "shard-mixed", "mix-coastal-balanced-38",
+                               1_700_000_700, 0.25, 3.8, 28.5, 45.0, 0.40, 6.0, 0.3),
+            PaddockObservation("mix-w2", "arena-flood", "shard-mixed", "mix-coastal-balanced-38",
+                               1_700_000_701, 0.25, 3.8, 27.0, 48.0, 0.40, 5.0, 0.3),
+            PaddockObservation("mix-csi5", "arena-flood", "shard-mixed", "mix-jump-pro-50",
+                               1_700_000_702, 0.21, 5.0, 13.0, 150.0, 0.45, 56.0, 0.9,
+                               event_tier="CSI5_STAR"),
+        ]
+        mixed_rep = self.arbiter.arbitrate_batch(mixed_obs)
+        mw1 = mixed_rep.verdicts_by_id["mix-w1"]
+        mw2 = mixed_rep.verdicts_by_id["mix-w2"]
+        mc5 = mixed_rep.verdicts_by_id["mix-csi5"]
+        checks["mixed_shard_csi5_no_whitelist"] = {
+            "passed": (
+                "shard-mixed" in mixed_rep.quarantined_shards
+                and mw1.quarantined and mw2.quarantined
+                and mc5.csi5_protected and not mc5.quarantined and mc5.effective_weight > 0.0
+            ),
+            "quarantined_shards": list(mixed_rep.quarantined_shards),
+            "protected_csi5_ids": list(mixed_rep.protected_csi5_ids),
         }
 
         ext_obs = PaddockObservation("ext-1", "arena-ext", "shard-ext", "mix-baltic-fine-42", 1_700_000_400,

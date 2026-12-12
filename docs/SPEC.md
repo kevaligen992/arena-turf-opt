@@ -25,7 +25,12 @@
 - 规范排序键：`canonical_key = (arena_id, shard_id, mix_id, observed_at, record_id)`。
 - 养护时间窗：半开区间 `[window_start, window_end)`；超出区间或 `is_padding=True` 的记录不进入特征统计、归约与精排梯度计算。
 
-### 1.3 数值不变式与误差上界
+### 1.3 安全裁决与缺测待复核
+- 安全关键探头通道为 `moisture_pct`、`rebound_kn`、`shear_mpa`、`drain_mmh`。任一通道读数缺失、非有限或命中哨兵值时，该记录进入**缺测待复核**（`pending_review`）状态：有效权重为 0，不参与归约、梯度与榜单，且不得作为放行依据；缺测回弹不得判为落锤尖峰。
+- 隔离/降权裁决仅可依据**实测在场**的异常证据（如含水率与排水双证积水、实测超限尖峰）；五星保护（`CSI5_STAR` 等）仅在全部安全证据齐备且落在物理包络内时按记录生效，不豁免同分片其他未查清记录。
+- 迟到补测记录随新批次生效后，当批裁决结果、榜单与残差对账必须反映补测内容；分片撤回后的检查点重放亦重新执行裁决。
+
+### 1.4 数值不变式与误差上界
 - **定点整数缩放因子**：`FIXED_SCALE = 10**15`。
 - **五态等价残差容限**：单条、微批、合批、乱序与分片切分五种执行形态下，聚合均值残差 `<= 1e-12`、方差残差 `<= 1e-12`、精排权重最大分量差 `<= 1e-12`、候选配方排序顺序 100% 一致。
 - **极端量纲保护**：输入含 `1e120`、`1e-120`、`-999.0`、`NaN` 或零方差常量列时，缩放输出必须全部为有限浮点数（`math.isfinite` 为真），不得抛出除零或溢出异常。
@@ -53,7 +58,7 @@
   "records": [...]
 }
 ```
-响应包含：`batch_id`、`rule_epoch`、`idempotent_replay`、`checkpoint_version`、`ranked_mixes`、`weights`、`quarantined_shards`、`probe_report`。重复提交相同 `batch_id` 且载荷摘要一致时返回幂等重放回执；相同 `batch_id` 但载荷摘要不同返回 HTTP `409`。
+响应包含：`batch_id`、`rule_epoch`、`idempotent_replay`、`checkpoint_version`、`ranked_mixes`、`weights`、`quarantined_shards`、`protected_csi5_ids`、`pending_review_record_ids`、`probe_report`。重复提交相同 `batch_id` 且载荷摘要一致时返回幂等重放回执；相同 `batch_id` 但载荷摘要不同返回 HTTP `409`。
 
 ### `GET /arena/vault`
 返回当前规则代次列表、活跃权重检查点快照、最近批次幂等回执与已撤回分片清单。
